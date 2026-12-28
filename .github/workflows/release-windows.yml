@@ -1,0 +1,268 @@
+name: Windows release builds
+
+# Builds osmium-tool release tags for Windows (x64) and attaches the result
+# as a GitHub Release asset on this fork.
+#
+# Usage: Actions -> "Windows release builds" -> Run workflow
+#   tags:  'all' (every upstream tag) or e.g. 'v1.19.0 v1.19.1'
+#   force: rebuild even if the asset already exists
+
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: 'osmium-tool tags to build (space separated) or "all"'
+        required: true
+        default: 'all'
+      force:
+        description: 'Rebuild even if the release asset already exists'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - name: Resolve tag list
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAGS: ${{ inputs.tags }}
+          OSMIUM_TOOL_TAGS: ${{ vars.OSMIUM_TOOL_TAGS }}
+        run: |
+          set -euo pipefail
+          tags="$INPUT_TAGS"
+          if [ "$tags" = "all" ] || [ -z "$tags" ]; then
+            tags="${OSMIUM_TOOL_TAGS:-}"
+          fi
+          if [ -z "$tags" ]; then
+            tags=$(gh api repos/osmcode/osmium-tool/tags --paginate --jq '.[].name' | sort -V | tr '\n' ' ')
+          fi
+          echo "Will build: $tags"
+          python3 -c 'import json,sys; print("matrix=" + json.dumps(sys.argv[1].split()))' "$tags" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        tag: ${{ fromJson(needs.plan.outputs.matrix) }}
+
+    steps:
+      - name: Resolve dependency versions for ${{ matrix.tag }}
+        id: deps
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          python3 - "$TAG" <<'PY' >> "$GITHUB_OUTPUT"
+          import re, sys, urllib.request
+          tag = sys.argv[1]
+
+          # osmium-tool tags that predate `find_package(Osmium <version>)`.
+          # Paired with the libosmium release published the same day.
+          NO_MIN_LIBOSMIUM = {
+              "v1.4.0": "2.9.0",
+              "v1.3.1": "2.7.2",
+              "v1.3.0": "2.5.3",
+              "v1.2.1": "2.4.1",
+              "v1.2.0": "2.3.0",
+              "v1.1.1": "2.2.0",
+              "v1.1.0": "2.2.0",
+              "v1.0.1": "2.1.0",
+              "v1.0.0": "2.0.0",
+          }
+
+          # Era-appropriate protozero (libosmium >= 2.10.0 bundles none).
+          # libosmium < 2.10.0 ships protozero in include/protozero.
+          PROTOZERO = {
+              "2.10": "v1.4.4",
+              "2.11": "v1.5.0",
+              "2.12": "v1.5.1",
+              "2.13": "v1.5.2",
+              "2.14": "v1.5.3",
+              "2.15": "v1.6.8",
+              "2.16": "v1.7.0",
+              "2.17": "v1.7.0",
+              "2.18": "v1.7.1",
+              "2.19": "v1.7.1",
+              "2.20": "v1.7.1",
+              "2.21": "v1.7.1",
+              "2.22": "v1.7.1",
+              "2.23": "v1.8.1",
+          }
+
+          def fetch_text(url):
+              return urllib.request.urlopen(url, timeout=60).read().decode("utf-8", "replace")
+
+          try:
+              cm = fetch_text(f"https://raw.githubusercontent.com/osmcode/osmium-tool/{tag}/CMakeLists.txt")
+          except Exception as exc:
+              sys.exit(f"cannot fetch CMakeLists.txt for {tag}: {exc}")
+
+          m = re.search(r"find_package\(\s*Osmium\s+([0-9][0-9.]*)", cm)
+          if m:
+              version = m.group(1).rstrip(".")
+          elif tag in NO_MIN_LIBOSMIUM:
+              version = NO_MIN_LIBOSMIUM[tag]
+          else:
+              sys.exit(f"cannot determine required libosmium version for {tag}")
+
+          parts = version.split(".")
+          minor = ".".join(parts[:2])
+          needs_protozero = (int(parts[0]), int(parts[1])) >= (2, 10)
+          protozero_tag = PROTOZERO.get(minor, "v1.8.1" if int(parts[1]) >= 23 else "v1.7.1") if needs_protozero else ""
+
+          print(f"libosmium_tag=v{version}")
+          print(f"libosmium_version={version}")
+          print(f"protozero_tag={protozero_tag}")
+          PY
+
+      - name: Check if asset already exists
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          asset="osmium-tool-${TAG#v}-windows-x64.zip"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" = "true" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$asset"; then
+            echo "Asset $asset already exists for $TAG, skipping (use force=true to rebuild)."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch sources
+        if: steps.check.outputs.skip != 'true'
+        env:
+          TAG: ${{ matrix.tag }}
+          LIBOSMIUM_TAG: ${{ steps.deps.outputs.libosmium_tag }}
+          PROTOZERO_TAG: ${{ steps.deps.outputs.protozero_tag }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "$TAG" https://github.com/osmcode/osmium-tool.git osmium-tool
+          git clone --quiet --depth 1 --branch "$LIBOSMIUM_TAG" https://github.com/osmcode/libosmium.git libosmium
+          if [ -n "$PROTOZERO_TAG" ]; then
+            git clone --quiet --depth 1 --branch "$PROTOZERO_TAG" https://github.com/mapbox/protozero.git protozero
+          fi
+          echo "osmium-tool:  $TAG"
+          echo "libosmium:    $LIBOSMIUM_TAG"
+          echo "protozero:    ${PROTOZERO_TAG:-(bundled in libosmium)}"
+
+      - name: Install dependencies with vcpkg
+        if: steps.check.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          vcpkg install \
+            --triplet x64-windows \
+            boost-program-options bzip2 expat lz4 nlohmann-json zlib
+
+      - name: Configure
+        if: steps.check.outputs.skip != 'true'
+        env:
+          PROTOZERO_TAG: ${{ steps.deps.outputs.protozero_tag }}
+        run: |
+          set -euo pipefail
+          ws="$(cygpath -m "$PWD")"
+          args=(
+            -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
+            -DOSMIUM_INCLUDE_DIR="$ws/libosmium/include"
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+            -DBUILD_TESTING=OFF
+          )
+          if [ -n "$PROTOZERO_TAG" ]; then
+            args+=(-DPROTOZERO_INCLUDE_DIR="$ws/protozero/include")
+          fi
+          cmake -S osmium-tool -B build -G "Visual Studio 17 2022" -A x64 "${args[@]}"
+
+      - name: Build
+        if: steps.check.outputs.skip != 'true'
+        run: cmake --build build --config Release --parallel
+
+      - name: Verify
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          exe=$(find build -path '*/Release/osmium.exe' | head -n 1)
+          test -n "$exe"
+          echo "Built: $exe"
+          "./$exe" --version
+
+      - name: Package
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          exe=$(find build -path '*/Release/osmium.exe' | head -n 1)
+          pkg="package"
+          mkdir -p "$pkg"
+          cp "$exe" "$pkg/osmium.exe"
+          for pat in 'boost_program_options-*.dll' 'bz2.dll' 'libexpat.dll' 'lz4.dll' 'zlib1.dll'; do
+            for f in /c/vcpkg/installed/x64-windows/bin/$pat; do
+              [ -e "$f" ] && cp "$f" "$pkg/"
+            done
+          done
+          cp osmium-tool/LICENSE* "$pkg/" 2>/dev/null || true
+          cp osmium-tool/README.md "$pkg/README.md" 2>/dev/null || true
+          ls -la "$pkg"
+          asset="${{ steps.check.outputs.asset }}"
+          7z a -tzip "$asset" ./$pkg/* > /dev/null
+          ls -la "$asset"
+          sha256sum "$asset" > "$asset.sha256"
+
+      - name: Publish release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.tag }}
+          ASSET: ${{ steps.check.outputs.asset }}
+          LIBOSMIUM_TAG: ${{ steps.deps.outputs.libosmium_tag }}
+          PROTOZERO_TAG: ${{ steps.deps.outputs.protozero_tag }}
+        run: |
+          set -euo pipefail
+          # Find the commit the upstream tag points at so the release tag in
+          # this fork points at the real upstream commit.
+          refs=$(git ls-remote https://github.com/osmcode/osmium-tool.git "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          commit=$(echo "$refs" | awk '/\^\{\}$/ {print $1}')
+          if [ -z "$commit" ]; then
+            commit=$(echo "$refs" | awk '{print $1}' | head -n 1)
+          fi
+          echo "Upstream commit for $TAG: $commit"
+
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            cat > notes.md <<EOF
+          Windows x64 build of osmium-tool $TAG.
+
+          - Source: https://github.com/osmcode/osmium-tool/releases/tag/$TAG
+          - libosmium: $LIBOSMIUM_TAG
+          - protozero: ${PROTOZERO_TAG:-(bundled in libosmium)}
+          - Built with MSVC (Visual Studio 2022, x64) against vcpkg dependencies (boost-program-options, bzip2, expat, lz4, nlohmann-json, zlib)
+
+          The zip contains \`osmium.exe\` plus the required runtime DLLs. Extract it anywhere
+          and run \`osmium.exe --version\`.
+          EOF
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
+              --target "$commit" \
+              --title "osmium-tool $TAG (Windows x64)" \
+              --notes-file notes.md
+          fi
+
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "$ASSET" "$ASSET.sha256"
