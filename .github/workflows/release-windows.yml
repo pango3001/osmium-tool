@@ -79,10 +79,10 @@ jobs:
               "v1.3.0": "2.5.3",
               "v1.2.1": "2.4.1",
               "v1.2.0": "2.3.0",
-              "v1.1.1": "2.2.0",
-              "v1.1.0": "2.2.0",
-              "v1.0.1": "2.1.0",
-              "v1.0.0": "2.0.0",
+              "v1.1.1": "2.3.0",
+              "v1.1.0": "2.3.0",
+              "v1.0.1": "2.3.0",
+              "v1.0.0": "2.3.0",
           }
 
           # Era-appropriate protozero (libosmium >= 2.10.0 bundles none).
@@ -175,9 +175,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # boost-program-options: osmium-tool itself.
+          # boost-crc/iterator/regex/variant: headers used by older libosmium
+          #   releases (modern libosmium >= 2.20 only needs them with C++11/14).
           vcpkg install \
             --triplet x64-windows \
-            boost-program-options bzip2 expat lz4 nlohmann-json zlib
+            boost-program-options boost-crc boost-iterator boost-regex boost-variant \
+            bzip2 expat lz4 nlohmann-json zlib
 
       - name: Configure
         if: steps.check.outputs.skip != 'true'
@@ -246,15 +250,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Find the commit the upstream tag points at so the release tag in
-          # this fork points at the real upstream commit.
-          refs=$(git ls-remote https://github.com/osmcode/osmium-tool.git "refs/tags/$TAG" "refs/tags/$TAG^{}")
-          commit=$(echo "$refs" | awk '/\^\{\}$/ {print $1}')
-          if [ -z "$commit" ]; then
-            commit=$(echo "$refs" | awk '{print $1}' | head -n 1)
-          fi
-          echo "Upstream commit for $TAG: $commit"
-
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             cat > notes.md <<EOF
           Windows x64 build of osmium-tool $TAG.
@@ -267,8 +262,10 @@ jobs:
           The zip contains \`osmium.exe\` plus the required runtime DLLs. Extract it anywhere
           and run \`osmium.exe --version\`.
           EOF
+            # The upstream tags are mirrored in this fork, so the release
+            # attaches to the existing tag (do NOT pass --target: the API
+            # rejects target_commitish for workflow tokens with HTTP 403).
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" \
-              --target "$commit" \
               --title "osmium-tool $TAG (Windows x64)" \
               --notes-file notes.md
           fi
