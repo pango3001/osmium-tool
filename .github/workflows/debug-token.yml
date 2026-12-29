@@ -1,0 +1,21 @@
+name: debug-token
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_DEBUG: api
+        run: |
+          echo "--- release view"
+          gh release view v1.19.0 -R pango3001/osmium-tool 2>&1 | head -5
+          echo "--- release create with upstream sha target"
+          gh release create v1.19.0 -R pango3001/osmium-tool --target e2afb9420e489fa5c300b7e4b25b03f235602b93 --title "osmium-tool v1.19.0 (Windows x64)" --notes "probe" 2>&1 | tail -30
