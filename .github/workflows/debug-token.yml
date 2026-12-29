@@ -13,9 +13,11 @@ jobs:
       - name: probe
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_DEBUG: api
         run: |
-          echo "--- release view"
-          gh release view v1.19.0 -R pango3001/osmium-tool 2>&1 | head -5
-          echo "--- release create with upstream sha target"
-          gh release create v1.19.0 -R pango3001/osmium-tool --target e2afb9420e489fa5c300b7e4b25b03f235602b93 --title "osmium-tool v1.19.0 (Windows x64)" --notes "probe" 2>&1 | tail -30
+          api=https://api.github.com/repos/pango3001/osmium-tool/releases
+          t() { echo "--- $1"; shift; curl -sS -o r.json -w 'HTTP %{http_code}\n' -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@" "$api"; head -c 250 r.json; echo; }
+          t "published release on existing tag v1.19.0" -d '{"tag_name":"v1.19.0","name":"t1"}'
+          t "draft release on existing tag v1.19.0" -d '{"tag_name":"v1.19.0","name":"t1","draft":true}'
+          t "published release on new tag v0.0.9" -d '{"tag_name":"v0.0.9","name":"t3"}'
+          t "draft release on new tag v0.0.10" -d '{"tag_name":"v0.0.10","name":"t4","draft":true}'
+          t "published release existing tag with target" -d '{"tag_name":"v1.19.0","name":"t5","target_commitish":"e2afb9420e489fa5c300b7e4b25b03f235602b93"}'
