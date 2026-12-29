@@ -15,12 +15,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -x
-          curl -sS -D h.txt -o /dev/null -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/pango3001/osmium-tool
-          grep -i "x-accepted-github-permissions" h.txt || true
-          echo "--- POST release"
-          curl -sS -o out.json -w '%{http_code}\n' -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/pango3001/osmium-tool/releases -d '{"tag_name":"v0.0.0-dbgwin","draft":true}'
-          head -c 400 out.json; echo
-          echo "--- GET token scopes"
-          curl -sS -D h2.txt -o /dev/null -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user
-          grep -i "x-oauth-scopes\|x-accepted" h2.txt || true
+          sha=$(git ls-remote https://github.com/pango3001/osmium-tool.git refs/heads/master | awk '{print $1}')
+          echo "fork master sha=$sha"
+          echo "--- gh release create with --target (fork sha)"
+          gh release create v0.0.0-dbg3 -R pango3001/osmium-tool --target "$sha" --title "dbg3" --notes "dbg" 2>&1 | head -5
+          echo "--- gh api POST release"
+          gh api -X POST repos/pango3001/osmium-tool/releases -f tag_name=v0.0.0-dbg4 -f draft=true 2>&1 | head -c 300; echo
+          echo "--- gh --version"
+          gh --version | head -2
